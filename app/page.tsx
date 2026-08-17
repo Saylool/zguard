@@ -1,235 +1,607 @@
 "use client";
 
+// ZGuard hackathon MVP dashboard.
+//
+// "AI understands the payment. ZGuard controls the payment.
+//  The user authorizes the payment."
+//
+// Same security architecture as before, unified into one page:
+// natural language → /api/intent (server-side LLM) → strict PaymentIntent →
+// ZGuard deterministic policy engine → explicit APPROVE & SIGN →
+// authorizePayment() re-evaluation → WebZjs local signing → testnet broadcast.
+
 import { useCallback, useEffect, useRef, useState } from "react";
+
+import type { IntentParseResult } from "@/lib/ai/intentSchema";
+import { authorizePayment, classifySendError } from "@/lib/payment/authorize";
+import type { PaymentState } from "@/lib/payment/authorize";
+import { evaluatePaymentIntent } from "@/lib/policy/engine";
+import { loadSpendingState, recordSpend } from "@/lib/policy/spending";
+import type {
+  PaymentIntent,
+  PolicyDecision,
+  SpendingState,
+  ZGuardPolicy,
+} from "@/lib/policy/types";
 import {
-  BalanceSummary,
-  WalletHandle,
-  clearStoredSeed,
+  TESTNET_EXPLORER_TX_URL,
+  ZATOSHIS_PER_ZEC,
+} from "@/lib/zcash/network";
+import {
   getBalance,
   getStoredSeed,
   initWallet,
   sendShielded,
+  type BalanceSummary,
+  type WalletHandle,
 } from "@/lib/zcash/wallet";
-import {
-  TESTNET_EXPLORER_TX_URL,
-  ZATOSHIS_PER_ZEC,
-  isTestnetShieldedCapableAddress,
-  zecToZatoshis,
-} from "@/lib/zcash/network";
 
-type Status = "idle" | "loading" | "ready" | "error";
-
-const box: React.CSSProperties = {
-  border: "1px solid #333",
-  borderRadius: 8,
-  padding: 16,
-  marginBottom: 16,
+// User-owned policy. Never sent to the LLM and never writable by AI output.
+const POLICY: ZGuardPolicy = {
+  maxTransactionZec: 0.02,
+  monthlyLimitZec: 0.1,
+  shieldedOnly: true,
+  requireUserApproval: true,
 };
 
-const mono: React.CSSProperties = {
-  fontFamily: "var(--font-geist-mono, monospace)",
-  fontSize: 12,
-  wordBreak: "break-all",
-};
+type WalletStatus = "connecting" | "connected" | "error";
+
+function fmtTaz(zatoshis: bigint | number): string {
+  return `${Number(zatoshis) / ZATOSHIS_PER_ZEC} TAZ`;
+}
+
+interface CheckItem {
+  label: string;
+  ok: boolean;
+}
+
+// Derives the per-rule checklist from the engine's decision reasons. Purely
+// presentational — the decision itself comes only from the policy engine.
+function buildChecks(decision: PolicyDecision): CheckItem[] {
+  const has = (fragment: string) =>
+    decision.reasons.some((r) => r.includes(fragment));
+  return [
+    {
+      label: `Transaction amount within limit (max ${POLICY.maxTransactionZec} TAZ)`,
+      ok: !has("maximum transaction limit") && !has("Invalid amount"),
+    },
+    {
+      label: `Monthly limit available (${POLICY.monthlyLimitZec} TAZ/month)`,
+      ok: !has("Monthly spending limit") && !has("spending state"),
+    },
+    {
+      label: "Testnet recipient valid (mainnet rejected)",
+      ok: !has("Recipient is not a valid"),
+    },
+    {
+      label: "Shielded payment required",
+      ok: !has("shielded Zcash transaction"),
+    },
+    { label: "User approval required", ok: true },
+  ];
+}
 
 export default function Home() {
-  const [status, setStatus] = useState<Status>("idle");
-  const [log, setLog] = useState<string[]>([]);
-  const [handle, setHandle] = useState<WalletHandle | null>(null);
+  // Wallet
+  const walletRef = useRef<WalletHandle | null>(null);
+  const [walletStatus, setWalletStatus] = useState<WalletStatus>("connecting");
+  const [walletError, setWalletError] = useState<string | null>(null);
+  const [address, setAddress] = useState<string | null>(null);
   const [balance, setBalance] = useState<BalanceSummary | null>(null);
   const [syncing, setSyncing] = useState(false);
-  const [sending, setSending] = useState(false);
-  const [toAddress, setToAddress] = useState("");
-  const [amountZec, setAmountZec] = useState("0.001");
-  const [txids, setTxids] = useState<string[]>([]);
-  const [showSeed, setShowSeed] = useState(false);
   const started = useRef(false);
 
-  const appendLog = useCallback((msg: string) => {
-    setLog((l) => [...l, `${new Date().toISOString().slice(11, 19)} ${msg}`]);
-  }, []);
-
-  const boot = useCallback(
-    async (fresh: boolean) => {
-      setStatus("loading");
-      try {
-        const stored = fresh ? null : getStoredSeed();
-        if (fresh) clearStoredSeed();
-        appendLog("Loading WebZjs wasm module + thread pool...");
-        const h = await initWallet(stored ?? undefined);
-        setHandle(h);
-        appendLog(
-          `Wallet ready (${stored ? "restored" : "new"}), birthday height ${h.birthdayHeight}`,
-        );
-        appendLog(`Unified address: ${h.address}`);
-        setStatus("ready");
-      } catch (e) {
-        appendLog(`ERROR: ${e instanceof Error ? e.message : String(e)}`);
-        setStatus("error");
-      }
-    },
-    [appendLog],
+  // Assistant flow
+  const [message, setMessage] = useState(
+    "Send 0.01 ZEC to John for invoice #123.",
   );
+  const [analyzing, setAnalyzing] = useState(false);
+  const [apiError, setApiError] = useState<string | null>(null);
+  const [parse, setParse] = useState<IntentParseResult | null>(null);
+  const [manualAddress, setManualAddress] = useState("");
+  // Frozen reviewed intent: this exact object is re-evaluated and signed.
+  const [intent, setIntent] = useState<PaymentIntent | null>(null);
+  const [decision, setDecision] = useState<PolicyDecision | null>(null);
+  const [spending, setSpending] = useState<SpendingState | null>(null);
+  const [payState, setPayState] = useState<PaymentState>("IDLE");
+  const [payError, setPayError] = useState<string | null>(null);
+  const [txids, setTxids] = useState<string[]>([]);
+
+  const refreshBalance = useCallback(async () => {
+    const wallet = walletRef.current;
+    if (!wallet) return;
+    setSyncing(true);
+    try {
+      await wallet.wallet.sync();
+      setBalance(await getBalance(wallet));
+    } catch {
+      // Balance refresh is best-effort; the dashboard shows "—" until synced.
+    }
+    setSyncing(false);
+  }, []);
 
   useEffect(() => {
     if (started.current) return;
     started.current = true;
-    void boot(false);
-  }, [boot]);
+    setSpending(loadSpendingState());
+    (async () => {
+      try {
+        const stored = getStoredSeed();
+        const handle = await initWallet(stored ?? undefined);
+        walletRef.current = handle;
+        setAddress(handle.address);
+        setWalletStatus("connected");
+        void refreshBalance();
+      } catch (e) {
+        setWalletStatus("error");
+        setWalletError(e instanceof Error ? e.message : String(e));
+      }
+    })();
+  }, [refreshBalance]);
 
-  const doSync = useCallback(async () => {
-    if (!handle) return;
-    setSyncing(true);
-    appendLog("Syncing with testnet lightwalletd...");
+  const runZGuard = (candidate: PaymentIntent) => {
+    setPayState("POLICY_CHECKING");
+    const state = loadSpendingState();
+    setSpending(state);
+    setIntent(candidate);
+    const result = evaluatePaymentIntent(candidate, POLICY, state);
+    setDecision(result);
+    setPayState(result.allowed ? "READY_FOR_APPROVAL" : "POLICY_BLOCKED");
+  };
+
+  const analyze = async () => {
+    setAnalyzing(true);
+    setApiError(null);
+    setParse(null);
+    setIntent(null);
+    setDecision(null);
+    setManualAddress("");
+    setPayState("IDLE");
+    setPayError(null);
+    setTxids([]);
     try {
-      await handle.wallet.sync();
-      const b = await getBalance(handle);
-      setBalance(b);
-      appendLog(
-        b
-          ? `Synced. Tip ${b.chainTipHeight}, scanned ${b.fullyScannedHeight}. ` +
-              `Orchard ${b.orchardZatoshis} zat, Sapling ${b.saplingZatoshis} zat, transparent ${b.unshieldedZatoshis} zat`
-          : "Synced, no summary available yet",
-      );
+      const res = await fetch("/api/intent", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ message }),
+      });
+      const data = (await res.json()) as IntentParseResult & { error?: string };
+      if (!res.ok) {
+        setApiError(data.error ?? `Request failed (${res.status}).`);
+        return;
+      }
+      setParse(data);
+      if (data.status === "ok") {
+        runZGuard(data.intent);
+      }
     } catch (e) {
-      appendLog(`SYNC ERROR: ${e instanceof Error ? e.message : String(e)}`);
+      setApiError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAnalyzing(false);
     }
-    setSyncing(false);
-  }, [handle, appendLog]);
+  };
 
-  const doSend = useCallback(async () => {
-    if (!handle) return;
-    const amount = Number(amountZec);
-    if (!Number.isFinite(amount) || amount <= 0) {
-      appendLog("BLOCKED: invalid amount");
+  const completeWithAddress = () => {
+    if (parse?.status !== "needs_address") return;
+    runZGuard({
+      recipient: parse.recipient,
+      recipientAddress: manualAddress.trim(),
+      amountZec: parse.amountZec,
+      reference: parse.reference,
+      privacyPreference: parse.privacyPreference,
+    });
+  };
+
+  const cancel = () => {
+    setIntent(null);
+    setDecision(null);
+    setPayState("IDLE");
+    setPayError(null);
+  };
+
+  const approveAndSign = async () => {
+    if (!intent) return;
+    const wallet = walletRef.current;
+    if (!wallet) {
+      setPayState("ERROR");
+      setPayError("Wallet is not connected.");
       return;
     }
-    if (!isTestnetShieldedCapableAddress(toAddress.trim())) {
-      appendLog(
-        "BLOCKED: recipient must be a testnet shielded-capable address (utest1... or ztestsapling1...)",
-      );
+
+    // Explicit user approval + fresh ZGuard re-evaluation of the exact
+    // reviewed intent, immediately before signing.
+    const auth = authorizePayment(intent, POLICY, loadSpendingState(), true);
+    if (!auth.authorized) {
+      setPayState("POLICY_BLOCKED");
+      setPayError(auth.reasons.join(" "));
       return;
     }
-    setSending(true);
-    appendLog(
-      `Proposing shielded transfer of ${amount} TAZ (${zecToZatoshis(amount)} zat)...`,
-    );
+
     try {
+      setPayError(null);
+      setPayState("SIGNING");
       const ids = await sendShielded(
-        handle,
-        toAddress.trim(),
-        zecToZatoshis(amount),
+        wallet,
+        auth.toAddress,
+        auth.valueZatoshis,
+        (phase) =>
+          setPayState(phase === "signing" ? "SIGNING" : "BROADCASTING"),
       );
-      setTxids((t) => [...t, ...ids]);
-      appendLog(`Broadcast OK. txid(s): ${ids.join(", ")}`);
+      setPayState("SUCCESS");
+      setTxids(ids);
+      setSpending(recordSpend(auth.valueZatoshis));
+      void refreshBalance();
     } catch (e) {
-      appendLog(`SEND ERROR: ${e instanceof Error ? e.message : String(e)}`);
+      // Never auto-retry: an ambiguous failure could otherwise double-spend.
+      setPayState(classifySendError(e));
+      setPayError(e instanceof Error ? e.message : String(e));
     }
-    setSending(false);
-  }, [handle, toAddress, amountZec, appendLog]);
+  };
+
+  const monthlySpent = spending ? spending.spentZatoshis : 0n;
+  const monthlyRemaining =
+    BigInt(Math.round(POLICY.monthlyLimitZec * ZATOSHIS_PER_ZEC)) -
+    monthlySpent;
+  const shieldedBalance = balance
+    ? balance.orchardZatoshis + balance.saplingZatoshis
+    : null;
+  const checks = decision ? buildChecks(decision) : [];
+  const inReview =
+    payState === "READY_FOR_APPROVAL" ||
+    payState === "SIGNING" ||
+    payState === "BROADCASTING";
 
   return (
-    <main style={{ maxWidth: 860, margin: "0 auto", padding: 24 }}>
-      <div
-        style={{
-          background: "#7a5c00",
-          color: "#fff",
-          padding: "6px 12px",
-          borderRadius: 6,
-          marginBottom: 16,
-          fontWeight: 600,
-        }}
-      >
-        ZCASH TESTNET — TAZ has no monetary value
-      </div>
-      <h1>ZGuard — Zcash wallet foundation spike</h1>
-      <p style={{ opacity: 0.8 }}>
-        WebZjs (librustzcash → Wasm) running entirely in this browser tab. Keys
-        never leave the browser.
-      </p>
+    <div className="zg-page">
+      <main className="zg-container">
+        <header className="zg-header">
+          <div className="zg-logo">
+            Z<span>Guard</span>
+          </div>
+          <div className="zg-tagline">AI Payment Firewall for Zcash</div>
+        </header>
+        <p className="zg-tagline">
+          AI understands the payment. ZGuard controls the payment. You authorize
+          the payment.
+        </p>
+        <div className="zg-banner">
+          ZCASH TESTNET — TAZ has no monetary value
+        </div>
 
-      <section style={box}>
-        <h2>Wallet</h2>
-        <p>Status: {status}</p>
-        {handle && (
-          <>
-            <p>Receive address (unified, testnet):</p>
-            <p style={mono}>{handle.address}</p>
-            <p>
-              Birthday height: {handle.birthdayHeight}{" "}
-              <button onClick={() => setShowSeed((s) => !s)}>
-                {showSeed ? "Hide" : "Show"} seed (local only)
-              </button>{" "}
-              <button onClick={() => boot(true)}>New wallet</button>
+        {/* Dashboard */}
+        <div className="zg-grid">
+          <div className="zg-card">
+            <h3>Network</h3>
+            <div className="zg-big">Zcash Testnet</div>
+          </div>
+          <div className="zg-card">
+            <h3>Wallet</h3>
+            <div className="zg-status-line">
+              <span
+                className={`zg-dot ${
+                  walletStatus === "connected"
+                    ? "zg-dot--green"
+                    : walletStatus === "connecting"
+                      ? "zg-dot--amber"
+                      : "zg-dot--red"
+                }`}
+              />
+              <span className="zg-big">
+                {walletStatus === "connected"
+                  ? "Connected"
+                  : walletStatus === "connecting"
+                    ? "Connecting..."
+                    : "Not connected"}
+              </span>
+            </div>
+            {walletStatus === "error" && (
+              <p className="zg-note">{walletError}</p>
+            )}
+            {address && (
+              <p className="zg-mono" style={{ marginTop: 8 }}>
+                {address.slice(0, 22)}...
+              </p>
+            )}
+          </div>
+          <div className="zg-card">
+            <h3>Testnet balance</h3>
+            <div className="zg-big">
+              {shieldedBalance === null
+                ? syncing
+                  ? "syncing..."
+                  : "—"
+                : fmtTaz(shieldedBalance)}
+            </div>
+            <p className="zg-note">
+              shielded
+              {balance ? ` · transparent ${fmtTaz(balance.unshieldedZatoshis)}` : ""}
             </p>
-            {showSeed && <p style={mono}>{handle.seedPhrase}</p>}
-          </>
-        )}
-      </section>
+          </div>
+          <div className="zg-card">
+            <h3>Privacy</h3>
+            <div className="zg-big">Shielded payments</div>
+            <p className="zg-note">Policy: Active</p>
+          </div>
+        </div>
 
-      <section style={box}>
-        <h2>Sync &amp; balance</h2>
-        <button onClick={doSync} disabled={!handle || syncing}>
-          {syncing ? "Syncing..." : "Sync now"}
-        </button>
-        {balance && (
-          <ul>
-            <li>Chain tip: {balance.chainTipHeight}</li>
-            <li>Fully scanned: {balance.fullyScannedHeight}</li>
-            <li>
-              Shielded (Orchard):{" "}
-              {balance.orchardZatoshis / ZATOSHIS_PER_ZEC} TAZ
-            </li>
-            <li>
-              Shielded (Sapling):{" "}
-              {balance.saplingZatoshis / ZATOSHIS_PER_ZEC} TAZ
-            </li>
-            <li>
-              Transparent: {balance.unshieldedZatoshis / ZATOSHIS_PER_ZEC} TAZ
-            </li>
-          </ul>
-        )}
-      </section>
-
-      <section style={box}>
-        <h2>Send shielded (testnet)</h2>
-        <p>
-          <input
-            style={{ width: "100%" }}
-            placeholder="utest1... or ztestsapling1..."
-            value={toAddress}
-            onChange={(e) => setToAddress(e.target.value)}
-          />
-        </p>
-        <p>
-          <input
-            style={{ width: 120 }}
-            value={amountZec}
-            onChange={(e) => setAmountZec(e.target.value)}
-          />{" "}
-          TAZ{" "}
-          <button onClick={doSend} disabled={!handle || sending || syncing}>
-            {sending ? "Proving + signing..." : "Send shielded"}
-          </button>
-        </p>
-        {txids.map((id) => (
-          <p key={id} style={mono}>
-            txid: {id} —{" "}
-            <a
-              href={`${TESTNET_EXPLORER_TX_URL}${id}`}
-              target="_blank"
-              rel="noreferrer"
-            >
-              view on explorer
-            </a>
+        <section className="zg-section">
+          <h2>Your ZGuard policy</h2>
+          <dl className="zg-kv">
+            <dt>Maximum transaction</dt>
+            <dd>{POLICY.maxTransactionZec} ZEC (TAZ)</dd>
+            <dt>Monthly limit</dt>
+            <dd>
+              {POLICY.monthlyLimitZec} ZEC (TAZ) — spent {fmtTaz(monthlySpent)},
+              remaining {fmtTaz(monthlyRemaining)}
+            </dd>
+            <dt>Shielded only</dt>
+            <dd>ON</dd>
+            <dt>Require user approval</dt>
+            <dd>ON</dd>
+          </dl>
+          <p className="zg-note">
+            The AI cannot read or change these limits. They are enforced by
+            deterministic code.
           </p>
-        ))}
-      </section>
+        </section>
 
-      <section style={box}>
-        <h2>Log</h2>
-        <div style={{ ...mono, whiteSpace: "pre-wrap" }}>{log.join("\n")}</div>
-      </section>
-    </main>
+        {/* Assistant */}
+        <section className="zg-section">
+          <h2>What would you like to pay?</h2>
+          <textarea
+            className="zg-input"
+            rows={2}
+            value={message}
+            onChange={(e) => setMessage(e.target.value)}
+            placeholder='e.g. "Send 0.01 ZEC to John for invoice #123."'
+          />
+          <div className="zg-actions">
+            <button className="zg-btn" onClick={analyze} disabled={analyzing}>
+              {analyzing ? "AI analyzing..." : "Analyze Payment"}
+            </button>
+          </div>
+          {apiError && (
+            <p className="zg-note zg-check-fail">Error: {apiError}</p>
+          )}
+        </section>
+
+        {parse?.status === "rejected" && (
+          <section className="zg-section">
+            <span className="zg-label zg-label--blocked">
+              Invalid AI output — rejected
+            </span>
+            <ul className="zg-list">
+              {parse.reasons.map((r) => (
+                <li key={r}>{r}</li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {parse?.status === "needs_address" && !intent && (
+          <section className="zg-section">
+            <span className="zg-label zg-label--ai">
+              AI generated proposal — not approved
+            </span>
+            <h2>Recipient address required</h2>
+            <p className="zg-note">
+              The AI understood <b>{parse.recipient}</b> / {parse.amountZec} TAZ,
+              but your message contained no Zcash address. The AI is not allowed
+              to invent one — paste the recipient&apos;s testnet address:
+            </p>
+            <div className="zg-actions">
+              <input
+                className="zg-input"
+                placeholder="utest1... or ztestsapling1..."
+                value={manualAddress}
+                onChange={(e) => setManualAddress(e.target.value)}
+              />
+              <button
+                className="zg-btn zg-btn--small"
+                onClick={completeWithAddress}
+                disabled={manualAddress.trim() === ""}
+              >
+                Continue with this address
+              </button>
+            </div>
+          </section>
+        )}
+
+        {intent && (
+          <section className="zg-section">
+            <span className="zg-label zg-label--ai">
+              AI generated proposal — not approved
+            </span>
+            <h2>AI proposal</h2>
+            <dl className="zg-kv">
+              <dt>Recipient</dt>
+              <dd>{intent.recipient}</dd>
+              <dt>Amount</dt>
+              <dd>{intent.amountZec} ZEC (TAZ)</dd>
+              <dt>Reference</dt>
+              <dd>{intent.reference || "—"}</dd>
+              <dt>Privacy</dt>
+              <dd>{intent.privacyPreference}</dd>
+              <dt>Address</dt>
+              <dd className="zg-mono">{intent.recipientAddress}</dd>
+            </dl>
+          </section>
+        )}
+
+        {intent && decision && (
+          <section className="zg-section">
+            <span
+              className={`zg-label ${
+                decision.allowed ? "zg-label--guard" : "zg-label--blocked"
+              }`}
+            >
+              ZGuard security check — deterministic, not AI
+            </span>
+            <ul className="zg-checks">
+              {checks.map((c) => (
+                <li
+                  key={c.label}
+                  className={c.ok ? "zg-check-pass" : "zg-check-fail"}
+                >
+                  {c.ok ? "✓" : "✗"} {c.label}
+                </li>
+              ))}
+            </ul>
+            <div
+              className={`zg-verdict ${
+                decision.allowed ? "zg-verdict--allowed" : "zg-verdict--blocked"
+              }`}
+            >
+              {decision.allowed ? "🟢 PAYMENT ALLOWED" : "🔴 PAYMENT BLOCKED"}
+            </div>
+            {!decision.allowed && (
+              <ul className="zg-list" style={{ marginTop: 10 }}>
+                {(payError ? [payError] : decision.reasons).map((r) => (
+                  <li key={r} className="zg-check-fail">
+                    {r}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {decision.allowed && (
+              <p className="zg-note">
+                Allowed by policy — the AI did not make this decision, and
+                nothing has been signed or sent.
+              </p>
+            )}
+          </section>
+        )}
+
+        {intent && decision?.allowed && inReview && (
+          <section className="zg-section" style={{ borderColor: "#1f5c3a" }}>
+            <span className="zg-label zg-label--guard">Payment review</span>
+            <dl className="zg-kv">
+              <dt>Network</dt>
+              <dd>Zcash Testnet</dd>
+              <dt>Recipient</dt>
+              <dd>{intent.recipient}</dd>
+              <dt>Address</dt>
+              <dd className="zg-mono">{intent.recipientAddress}</dd>
+              <dt>Amount</dt>
+              <dd>
+                {intent.amountZec} ZEC (TAZ) —{" "}
+                {decision.amountZatoshis?.toString()} zatoshis
+              </dd>
+              <dt>Reference</dt>
+              <dd>{intent.reference || "—"}</dd>
+              <dt>Privacy</dt>
+              <dd>Shielded</dd>
+              <dt>ZGuard</dt>
+              <dd>PASSED</dd>
+            </dl>
+            <p className="zg-note">
+              This transaction will not be signed until you approve it. ZGuard
+              re-checks this exact payment again at the moment you approve.
+            </p>
+            {payState === "READY_FOR_APPROVAL" ? (
+              <div className="zg-actions">
+                <button
+                  className="zg-btn zg-btn--approve"
+                  onClick={approveAndSign}
+                >
+                  APPROVE &amp; SIGN
+                </button>
+                <button className="zg-btn zg-btn--ghost" onClick={cancel}>
+                  CANCEL
+                </button>
+              </div>
+            ) : (
+              <div style={{ marginTop: 14 }}>
+                <p className="zg-big">
+                  {payState === "SIGNING"
+                    ? "🔐 Signing locally..."
+                    : "📡 Broadcasting to Zcash Testnet..."}
+                </p>
+                <p className="zg-note">
+                  Your wallet keys remain in your browser.
+                </p>
+              </div>
+            )}
+          </section>
+        )}
+
+        {payState === "SUCCESS" && (
+          <section className="zg-section" style={{ borderColor: "#1f5c3a" }}>
+            <div className="zg-verdict zg-verdict--allowed">
+              ✓ Payment submitted
+            </div>
+            {txids.map((id) => (
+              <p key={id} className="zg-mono" style={{ marginTop: 12 }}>
+                TXID: {id}
+                <br />
+                <a
+                  href={`${TESTNET_EXPLORER_TX_URL}${id}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ textDecoration: "underline" }}
+                >
+                  View on testnet explorer
+                </a>
+              </p>
+            ))}
+          </section>
+        )}
+
+        {(payState === "ERROR" || payState === "INSUFFICIENT_FUNDS") && (
+          <section className="zg-section" style={{ borderColor: "#6b2525" }}>
+            <div className="zg-verdict zg-verdict--blocked">
+              {payState === "INSUFFICIENT_FUNDS"
+                ? "INSUFFICIENT TESTNET FUNDS"
+                : "TRANSACTION FAILED"}
+            </div>
+            <p className="zg-note zg-mono" style={{ marginTop: 10 }}>
+              {payError}
+            </p>
+            <p className="zg-note">
+              No transaction was broadcast.{" "}
+              {payState === "INSUFFICIENT_FUNDS" &&
+                "Fund the wallet address shown above via https://fauzec.com, wait for sync, then try again."}
+            </p>
+            <div className="zg-actions">
+              <button className="zg-btn zg-btn--ghost" onClick={cancel}>
+                Back
+              </button>
+            </div>
+          </section>
+        )}
+
+        {/* Security + privacy explanations */}
+        <section className="zg-section">
+          <h2>Wallet security</h2>
+          <p style={{ fontSize: 14, marginBottom: 8 }}>
+            Your private keys never leave your browser.
+          </p>
+          <dl className="zg-kv">
+            <dt>AI never receives</dt>
+            <dd>seed phrase · private key · spending key · wallet credentials</dd>
+            <dt>AI cannot</dt>
+            <dd>
+              sign transactions · broadcast transactions · change your spending
+              limits
+            </dd>
+          </dl>
+        </section>
+
+        <section className="zg-section">
+          <h2>Why shielded?</h2>
+          <p style={{ fontSize: 14 }}>
+            Zcash allows shielded transactions that can hide transaction details
+            from public blockchain observers. ZGuard requires shielded payments
+            by policy, and the wallet layer (librustzcash) — not the AI —
+            determines how the transaction is actually constructed.
+          </p>
+        </section>
+
+        <div className="zg-footer-links">
+          <a href="/wallet">Wallet internals</a>
+          <a href="/policy">Policy engine tester</a>
+        </div>
+      </main>
+    </div>
   );
 }

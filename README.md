@@ -1,11 +1,28 @@
-# ZGuard — Zcash Testnet Foundation Spike
+# ZGuard — AI Payment Firewall for Zcash (Testnet MVP)
 
 ZGuard is an **AI Payment Firewall for Zcash**: AI can propose payments, a deterministic
 policy engine validates them, and the user controls approval/signing.
 
-This repository currently contains the **foundation spike** (Next.js + WebZjs
-(librustzcash → WebAssembly) + Zcash Testnet, wallet entirely in the browser) and the
-**deterministic ZGuard policy engine** with its test suite. No AI layer yet.
+> AI understands the payment. ZGuard controls the payment. The user authorizes the payment.
+
+Flow: natural language → server-side LLM route (`/api/intent`) → strictly validated
+`PaymentIntent` → deterministic ZGuard policy engine → 🟢 ALLOWED / 🔴 BLOCKED →
+explicit user **APPROVE & SIGN** → `authorizePayment()` re-evaluates the exact reviewed
+intent at sign time → WebZjs signs locally in the browser → broadcast to Zcash Testnet.
+
+## Pages
+
+- `/` — the MVP dashboard and demo: network/wallet/balance/policy cards, AI payment
+  assistant, ZGuard security check, payment review with APPROVE & SIGN / CANCEL,
+  signing/broadcast/insufficient-funds states, security & privacy explainers.
+- `/wallet` — developer page for the raw wallet foundation (address, sync, balances,
+  manual send).
+- `/policy` — minimal policy-engine tester.
+- `/assistant` — earlier minimal assistant flow (kept for reference).
+
+The demo requires `OPENAI_API_KEY` (server-side only) for the AI step, and testnet
+funds (see faucet below) for a real broadcast. Without funds the flow ends honestly at
+INSUFFICIENT TESTNET FUNDS — no txid is ever faked.
 
 ## Policy engine (`lib/policy/`)
 
@@ -30,14 +47,25 @@ The security boundary between untrusted AI payment intents and the wallet:
 ALLOW means "permitted by policy" only — explicit user approval always precedes
 signing, and the engine cannot send transactions. `/policy` is a minimal test UI.
 
-## Architecture (spike)
+## Approval boundary (`lib/payment/authorize.ts`)
+
+`authorizePayment(intent, policy, freshSpendingState, userApproved)` is the only path
+to the wallet: it requires the explicit approval flag AND re-evaluates the exact
+reviewed intent through the policy engine at sign time, then returns integer zatoshis
++ recipient for `sendShielded` (propose → prove+sign in a browser web worker →
+broadcast). Failures are never auto-retried (duplicate-spend safety); insufficient
+balance surfaces as a distinct state. 44 security tests cover the boundary
+(`lib/payment/authorize.test.ts`, `lib/ai/intentSchema.test.ts`, `lib/policy/engine.test.ts`).
+
+## Architecture
 
 - **Next.js 15 / TypeScript / App Router**, Vercel-compatible. No custom server.
 - **WebZjs** (`@chainsafe/webzjs-wallet`, built from source) vendored under
   `public/webzjs/`. Loaded at runtime in the browser via dynamic import.
 - **All wallet state and keys live in the browser.** The seed phrase is generated
   client-side and (for this spike only) persisted in `localStorage`. Nothing secret is
-  ever sent to a server, API route, or LLM. There are no API routes in this project.
+  ever sent to a server, API route, or LLM. The only API route (`/api/intent`) receives
+  the user's natural-language message and nothing else.
 - **Zcash Testnet** via ChainSafe's public gRPC-web proxy for lightwalletd:
   `https://zcash-testnet.chainsafe.dev` (proxies `testnet.zec.rocks:443`).
 - COOP/COEP headers (see `next.config.ts`) enable `SharedArrayBuffer` for
@@ -89,7 +117,7 @@ Use the Zcash Foundation faucet at https://fauzec.com — paste the unified addr
 (`utest1...`) shown by the app. 1 TAZ per address per 24h, delivered shielded.
 TAZ has no monetary value. Never enter a mainnet address or real funds.
 
-## What the spike page does
+## What the wallet layer does
 
 1. Generates (or restores) a testnet wallet fully client-side; shows the unified address.
 2. Fetches the current chain tip from the lightwalletd proxy (used as wallet birthday).

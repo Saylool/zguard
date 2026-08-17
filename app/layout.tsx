@@ -14,7 +14,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: "ZGuard",
-  description: "AI Payment Firewall for Zcash — testnet foundation spike",
+  description: "AI Payment Firewall for Zcash — testnet MVP",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
