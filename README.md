@@ -1,36 +1,82 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# ZGuard — Zcash Testnet Foundation Spike
 
-## Getting Started
+ZGuard is an **AI Payment Firewall for Zcash**: AI can propose payments, a deterministic
+policy engine validates them, and the user controls approval/signing.
 
-First, run the development server:
+This repository currently contains only the **highest-risk foundation spike**:
+Next.js + WebZjs (librustzcash → WebAssembly) + Zcash Testnet, running the wallet
+entirely in the browser. No AI, policy engine, or ZGuard UI yet.
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+## Architecture (spike)
+
+- **Next.js 15 / TypeScript / App Router**, Vercel-compatible. No custom server.
+- **WebZjs** (`@chainsafe/webzjs-wallet`, built from source) vendored under
+  `public/webzjs/`. Loaded at runtime in the browser via dynamic import.
+- **All wallet state and keys live in the browser.** The seed phrase is generated
+  client-side and (for this spike only) persisted in `localStorage`. Nothing secret is
+  ever sent to a server, API route, or LLM. There are no API routes in this project.
+- **Zcash Testnet** via ChainSafe's public gRPC-web proxy for lightwalletd:
+  `https://zcash-testnet.chainsafe.dev` (proxies `testnet.zec.rocks:443`).
+- COOP/COEP headers (see `next.config.ts`) enable `SharedArrayBuffer` for
+  multithreaded Wasm (wasm-bindgen-rayon thread pool + sync web worker).
+
+## Building WebZjs from source
+
+`@chainsafe/webzjs-wallet` is not published to npm; it must be built from
+https://github.com/ChainSafe/WebZjs (commands from its `justfile`):
+
+Prerequisites: Rust `nightly-2025-01-07` (+ `rust-src`, `wasm32-unknown-unknown`),
+`wasm-pack` ≥ 0.13, clang ≥ 17.
+
+```sh
+git clone https://github.com/ChainSafe/WebZjs webzjs && cd webzjs
+rustup toolchain install nightly-2025-01-07 --component rust-src --target wasm32-unknown-unknown
+
+cd crates/webzjs-wallet
+CC=clang-18 AR=llvm-ar-18 CC_wasm32_unknown_unknown=clang-18 AR_wasm32_unknown_unknown=llvm-ar-18 \
+wasm-pack build -t web --release --scope chainsafe --out-dir ../../packages/webzjs-wallet \
+  --no-default-features --features="wasm wasm-parallel" -Z build-std="panic_abort,std"
+cd ../.. && ./add-worker-module.sh
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Copy `packages/webzjs-wallet/` into this repo's `public/webzjs/webzjs-wallet/`, then apply
+two one-line patches (required because we load the `wasm-pack -t web` output directly from
+`/public` without a bundler — both files import the package *directory*, which only
+bundlers can resolve):
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+- `snippets/wasm-bindgen-rayon-*/src/workerHelpers.js`:
+  `import('../../..')` → `import('../../../webzjs_wallet.js')`
+- `snippets/wasm_thread-*/src/wasm32/js/web_worker_module.bundler.js`:
+  `from "../../../../../"` → `from "../../../../../webzjs_wallet.js"`
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+Without the second patch, `wallet.sync()` hangs forever (its web worker fails silently).
 
-## Learn More
+## Running locally
 
-To learn more about Next.js, take a look at the following resources:
+```sh
+npm install
+npm run dev   # http://localhost:3000
+```
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+`npm run build` produces the Vercel-compatible production build.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Getting testnet funds (TAZ)
 
-## Deploy on Vercel
+Use the Zcash Foundation faucet at https://fauzec.com — paste the unified address
+(`utest1...`) shown by the app. 1 TAZ per address per 24h, delivered shielded.
+TAZ has no monetary value. Never enter a mainnet address or real funds.
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## What the spike page does
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+1. Generates (or restores) a testnet wallet fully client-side; shows the unified address.
+2. Fetches the current chain tip from the lightwalletd proxy (used as wallet birthday).
+3. Syncs with testnet and shows Orchard/Sapling/transparent balances.
+4. Sends a small shielded transaction (propose → prove+sign in a browser web worker →
+   broadcast), only to `utest1...`/`ztestsapling1...` recipients, and links the txid to
+   https://testnet.zcashexplorer.app.
+
+## Security invariants
+
+- Seed/spending keys never leave the browser; no server or LLM ever sees them.
+- No wallet code runs in a serverless/API route; the repo has none.
+- Mainnet addresses are rejected; the network is hardcoded to `"test"`.
