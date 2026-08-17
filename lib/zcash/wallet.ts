@@ -137,7 +137,9 @@ export async function sendShielded(
   handle: WalletHandle,
   toAddress: string,
   valueZatoshis: bigint,
+  onPhase?: (phase: "signing" | "broadcasting") => void,
 ): Promise<string[]> {
+  onPhase?.("signing");
   const proposal = await handle.wallet.propose_transfer(
     handle.accountId,
     toAddress,
@@ -148,6 +150,7 @@ export async function sendShielded(
     handle.seedPhrase,
     0,
   );
+  onPhase?.("broadcasting");
   await handle.wallet.send_authorized_transactions(txidsFlat);
   const txids: string[] = [];
   for (let i = 0; i + 32 <= txidsFlat.length; i += 32) {
