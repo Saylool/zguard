@@ -3,9 +3,32 @@
 ZGuard is an **AI Payment Firewall for Zcash**: AI can propose payments, a deterministic
 policy engine validates them, and the user controls approval/signing.
 
-This repository currently contains only the **highest-risk foundation spike**:
-Next.js + WebZjs (librustzcash → WebAssembly) + Zcash Testnet, running the wallet
-entirely in the browser. No AI, policy engine, or ZGuard UI yet.
+This repository currently contains the **foundation spike** (Next.js + WebZjs
+(librustzcash → WebAssembly) + Zcash Testnet, wallet entirely in the browser) and the
+**deterministic ZGuard policy engine** with its test suite. No AI layer yet.
+
+## Policy engine (`lib/policy/`)
+
+The security boundary between untrusted AI payment intents and the wallet:
+
+- `types.ts` — `PaymentIntent` (untrusted AI output), `ZGuardPolicy` (user-owned,
+  never part of AI output), `SpendingState`, `PolicyDecision`.
+- `engine.ts` — pure, deterministic `evaluatePaymentIntent(intent, policy, spendingState)`
+  → `{ allowed, reasons[], amountZatoshis, requiresUserApproval: true }`. No LLM involved.
+  Checks: amount validity (rejects zero/negative/NaN/Infinity/sub-zatoshi precision;
+  integer-zatoshi bigint math throughout), per-transaction limit, monthly limit,
+  shielded-only, testnet recipient (mainnet rejected; full address decoding happens
+  again in librustzcash at `propose_transfer`, so this gate fails closed twice).
+  Malformed policy values also fail closed.
+- `spending.ts` — browser-localStorage monthly spend tracking (documented MVP
+  limitation; swappable behind the `SpendingState` interface for a server-side or
+  transaction-derived ledger later).
+- `engine.test.ts` — 20 security tests (`npm test`, Vitest): limits, boundaries
+  (exact limit ALLOW, +1 zatoshi BLOCK), invalid amounts/addresses, mainnet rejection,
+  shielded-only, AI-manipulation scenarios, determinism.
+
+ALLOW means "permitted by policy" only — explicit user approval always precedes
+signing, and the engine cannot send transactions. `/policy` is a minimal test UI.
 
 ## Architecture (spike)
 
